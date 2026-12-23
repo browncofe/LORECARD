@@ -10,6 +10,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Noto+Sans+TC:wght@300;400;500;700;900&family=Noto+Serif+TC:wght@500;700;900&family=Oswald:wght@500;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
+  <script src="config.js" defer></script>
   <script src="model.js" defer></script>
   <script src="app.js" defer></script>
 </head>
@@ -61,14 +63,21 @@
 
       <nav class="hud-nav" aria-label="主要導覽">
         <a href="#home" id="homeNav">檔案陳列</a>
+        <a href="#explore" id="exploreNav">探索共振</a>
         <a href="#new" id="newNav">建立檔案</a>
         <button type="button" class="nav-btn" data-act="import">匯入</button>
       </nav>
 
-      <button type="button" class="local-node" id="localStatus" data-act="apiSettings" title="設定 AI API 金鑰與模型">
-        <i class="node-dot"></i>
-        <span>GEMINI API</span>
-      </button>
+      <div class="hud-actions">
+        <button type="button" class="local-node" id="localStatus" data-act="apiSettings" title="設定 AI API 金鑰與模型">
+          <i class="node-dot"></i>
+          <span>GEMINI API</span>
+        </button>
+        <button type="button" class="auth-pill" id="authBtn" data-act="authModal" title="登入、註冊或設定雲端同步">
+          <i class="auth-dot"></i>
+          <span>登入 / 雲端</span>
+        </button>
+      </div>
     </div>
   </header>
 

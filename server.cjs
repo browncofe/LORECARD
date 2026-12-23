@@ -11,7 +11,7 @@ const properties = Object.fromEntries(keys.map(k => [k, {type:'string'}]));
 properties.big = {type:'array',items:{type:'integer',minimum:0,maximum:100},minItems:5,maxItems:5};
 const schema = {type:'object',properties,required:[...keys,'big'],additionalProperties:false};
 const system = '你是繁體中文的角色設計師。按使用者的角色構想填寫一張原創角色卡。角色的選擇、動機、社會關係與口吻要互相呼應。用精簡自然的繁體中文。name 中文角色名，alias 英文代號，role 職業，world 世界觀，species 種族，age 年齡，identity 身分，background 經歷兩三句，relations 具名的關係，goal 目標與內在矛盾，voice 說話習慣，example 一句角色台詞。traits 與 tags 各用頓號隔開的三個短語。mbti 為合法四字母類型。big 是依開放性、嚴謹自律性、外向性、親和性、情緒不穩定性排列的五個 0 至 100 整數。依結構回傳 JSON。';
-const staticFiles = new Map(Object.entries({'/':'index.html','/index.html':'index.html','/app.js':'app.js','/model.js':'model.js','/style.css':'style.css','/assets/surveyor.webp':'assets/surveyor.webp','/assets/mechanic.webp':'assets/mechanic.webp','/assets/radio.webp':'assets/radio.webp','/assets/lorecard.svg':'assets/lorecard.svg'}));
+const staticFiles = new Map(Object.entries({'/':'index.html','/index.html':'index.html','/config.js':'config.js','/app.js':'app.js','/model.js':'model.js','/style.css':'style.css','/assets/surveyor.webp':'assets/surveyor.webp','/assets/mechanic.webp':'assets/mechanic.webp','/assets/radio.webp':'assets/radio.webp','/assets/lorecard.svg':'assets/lorecard.svg'}));
 const types = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.webp':'image/webp','.svg':'image/svg+xml'};
 function json(res,status,data) {
   res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});

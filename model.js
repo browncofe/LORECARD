@@ -15,7 +15,7 @@ const Lore = (() => {
   ];
   const fields={name:'角色名稱',alias:'英文代號',role:'職業',identity:'身分',age:'年齡',species:'種族',world:'世界觀',background:'角色背景',relations:'社會關係',goal:'目標與矛盾',traits:'行為特質',voice:'說話方式',example:'台詞範例',tags:'自訂標籤'};
   const art=['surveyor','mechanic','radio'];
-  const empty=()=>({...Object.fromEntries(Object.keys(fields).map(k=>[k,''])),mode:'mbti',mbti:'ISFJ',big:[45,65,35,65,50],portrait:'',image:'',id:crypto.randomUUID(),updated:Date.now(),sample:false});
+  const empty=()=>({...Object.fromEntries(Object.keys(fields).map(k=>[k,''])),mode:'mbti',mbti:'ISFJ',big:[45,65,35,65,50],portrait:'',image:'',id:crypto.randomUUID(),updated:Date.now(),sample:false,isPublic:false,userId:'',authorName:''});
   const examples=[
     {name:'岑霧',alias:'MIST',role:'遺址測繪員',world:'被海霧包圍的舊港區',background:'舊港的地圖上，有一條只有退潮時才出現的街。岑霧每週都回去測量，等一個從未按時歸隊的人。',relations:'與前領航員徐岸共享一本測量日誌。',goal:'想補完失蹤隊友的最後一條路線，卻遲遲不肯交出原圖。',voice:'句子短，習慣用方位和距離描述感受。',example:'往東三步。你聽，橋底還有回聲。',traits:'先觀察再行動、記得每一處地標',tags:'冷靜、觀察敏銳、舊港',mbti:'INTJ',big:[82,88,23,42,38],portrait:'surveyor',age:'27',species:'人類',identity:'舊港測繪隊前成員'},
     {name:'洛岐',alias:'ROOK',role:'流動機械師',world:'以貨運軌道連結的內陸城鎮',background:'洛岐把退役貨車改成一間修理鋪。每修好一件東西，他就把主人說過的一句話刻在工作檯底下。',relations:'在老車掌溫妮的車庫寄放零件。',goal:'替故鄉修復停擺的纜車，又擔心回去後無法再次出發。',voice:'常借零件做比喻，說話帶點乾幽默。',example:'先別急著換。壞掉的通常是我們對它的猜測。',traits:'拆解問題、臨場應變',tags:'務實、機械、旅人',mode:'big',mbti:'ISTP',big:[72,44,35,42,24],portrait:'mechanic',age:'34',species:'人類',identity:'自由維修技師'},
@@ -41,6 +41,9 @@ const Lore = (() => {
     if(!transfer && typeof input.id==='string')c.id=input.id;
     if(!transfer && Number.isFinite(input.updated))c.updated=input.updated;
     c.sample=!transfer && input.sample===true;
+    c.isPublic=!transfer && input.isPublic===true;
+    if(!transfer && typeof input.userId==='string')c.userId=input.userId;
+    if(!transfer && typeof input.authorName==='string')c.authorName=input.authorName;
     return c;
   }
   const record=c=>({format:'lorecard',version:1,character:Object.fromEntries([...Object.keys(fields),'mode','mbti','big','portrait','image'].map(k=>[k,c[k]]))});
@@ -66,13 +69,18 @@ const Lore = (() => {
     required:[...aiDraftKeys,'big']
   };
   function coerceDraft(raw){
+    if(Array.isArray(raw))raw=raw[0];
+    if(raw&&typeof raw==='object'&&(raw.draft||raw.character))raw=raw.draft||raw.character;
     if(!raw||typeof raw!=='object')throw Error('AI 回傳格式無法解析。');
     const out={};
     for(const k of aiDraftKeys){
-      out[k]=raw[k]==null?'':String(raw[k]).trim();
+      const val=raw[k];
+      const str=val==null?'':Array.isArray(val)?val.map(v=>String(v??'').trim()).filter(Boolean).join('、'):String(val);
+      out[k]=str.trim().slice(0,k==='name'?100:6000);
     }
     if(!out.name)throw Error('AI 未能產生有效的角色名稱，請再試一次。');
-    out.mbti=/^[EI][SN][TF][JP]$/i.test(out.mbti)?out.mbti.toUpperCase():'ISFJ';
+    const mbtiMatch=out.mbti.match(/[EI][SN][TF][JP]/i);
+    out.mbti=mbtiMatch?mbtiMatch[0].toUpperCase():'ISFJ';
     const arr=Array.isArray(raw.big)?raw.big:[];
     out.big=Array.from({length:5},(_,i)=>{
       const n=Math.round(Number(arr[i]));
@@ -80,5 +88,38 @@ const Lore = (() => {
     });
     return out;
   }
-  return {dimensions,pairs,fields,art,empty,normalize,record,imported,prompt,examples,aiDraftKeys,aiSystemPrompt,geminiSchema,coerceDraft};
+  function fromRow(row){
+    const updated=row.updated_at?Date.parse(row.updated_at):Date.now();
+    return normalize({
+      ...row,
+      isPublic:row.is_public===true,
+      userId:row.user_id||'',
+      authorName:row.author_name||'',
+      updated:Number.isFinite(updated)?updated:Date.now(),
+      sample:false
+    });
+  }
+  function toRow(c,userId,authorName){
+    const row={id:c.id,user_id:userId,author_name:authorName||'',mode:c.mode,mbti:c.mbti,big:c.big.slice(),portrait:c.portrait||'',image:c.image||'',is_public:Boolean(c.isPublic)};
+    for(const k of Object.keys(fields))row[k]=c[k]||'';
+    return row;
+  }
+  function resonance(base,target){
+    const bBig=Array.isArray(base?.big)&&base.big.length===5?base.big:[50,50,50,50,50];
+    const tBig=Array.isArray(target?.big)&&target.big.length===5?target.big:[50,50,50,50,50];
+    const dist=Math.sqrt(bBig.reduce((acc,v,i)=>acc+Math.pow(v-tBig[i],2),0));
+    const bigScore=Math.max(0,Math.min(100,Math.round((1-dist/Math.sqrt(50000))*100)));
+    const bM=base?.mbti||'ISFJ',tM=target?.mbti||'ISFJ';
+    let match=0;
+    for(let i=0;i<4;i++)if(bM[i]===tM[i])match++;
+    const mbtiScore=match*25;
+    const tok=c=>new Set([c?.tags,c?.traits,c?.world].join(',').split(/[,，、\s/]+/).map(s=>s.trim().toLowerCase()).filter(s=>s.length>0));
+    const aSet=tok(base),bSet=tok(target);
+    const shared=[...aSet].filter(x=>bSet.has(x));
+    const unionSize=new Set([...aSet,...bSet]).size;
+    const tagScore=unionSize?Math.round((shared.length/unionSize)*100):0;
+    const score=unionSize?Math.round(bigScore*0.55+mbtiScore*0.25+tagScore*0.2):Math.round(bigScore*0.68+mbtiScore*0.32);
+    return {score,bigScore,mbtiScore,tagScore,sharedTags:shared};
+  }
+  return {dimensions,pairs,fields,art,empty,normalize,record,imported,prompt,examples,aiDraftKeys,aiSystemPrompt,geminiSchema,coerceDraft,fromRow,toRow,resonance};
 })();

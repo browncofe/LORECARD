@@ -55,14 +55,21 @@ const waveDivider = () => `<div class="wave-divider" aria-hidden="true">
 
 const key = 'lorecard.library.v1';
 const aiConfigKey = 'lorecard.ai.v1';
+const cloudConfigKey = 'lorecard.cloud.v1';
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const scrambleMap = new WeakMap();
 
 let cards = [];
+let publicCards = [];
+let publicLoading = false;
 let storageFault = false;
 let query = '';
 let modeFilter = 'all';
 let order = 'recent';
+let exploreRefId = '';
+let exploreQuery = '';
+let exploreMode = 'all';
+let exploreSort = 'match';
 let featuredIndex = 0;
 let draft = null;
 let dirty = false;
@@ -74,7 +81,71 @@ let eqActive = false;
 let localServerReady = false;
 let localServerModel = '';
 let revealKey = false;
+let currentUser = null;
+let authTab = 'signin';
+let sbClient = null;
+let sbSignature = '';
+let cloudBusy = false;
 let timer;
+
+function loadCloudConfig() {
+  const base = window.LORECARD_CONFIG || {};
+  try {
+    const saved = JSON.parse(localStorage.getItem(cloudConfigKey) || '{}');
+    return {
+      supabaseUrl: (saved.supabaseUrl ?? base.supabaseUrl ?? '').trim(),
+      supabaseKey: (saved.supabaseKey ?? base.supabaseKey ?? '').trim()
+    };
+  } catch {
+    return {
+      supabaseUrl: (base.supabaseUrl || '').trim(),
+      supabaseKey: (base.supabaseKey || '').trim()
+    };
+  }
+}
+
+let cloudConfig = loadCloudConfig();
+
+function persistCloudConfig() {
+  try {
+    localStorage.setItem(cloudConfigKey, JSON.stringify(cloudConfig));
+  } catch {
+    // Ignore storage quota issues
+  }
+  sbClient = null;
+  sbSignature = '';
+  updateAuthBadge();
+}
+
+function getSupabase() {
+  const url = cloudConfig.supabaseUrl.trim();
+  const anon = cloudConfig.supabaseKey.trim();
+  if (!url || !anon || !window.supabase?.createClient) return null;
+  const sig = `${url}::${anon}`;
+  if (!sbClient || sbSignature !== sig) {
+    sbClient = window.supabase.createClient(url, anon);
+    sbSignature = sig;
+  }
+  return sbClient;
+}
+
+function authorDisplayName() {
+  if (!currentUser) return '';
+  return (currentUser.user_metadata?.display_name || currentUser.email?.split('@')[0] || 'CREATOR').trim();
+}
+
+function updateAuthBadge() {
+  const btn = $('#authBtn');
+  if (!btn) return;
+  const span = btn.querySelector('span');
+  if (currentUser) {
+    btn.classList.add('signed-in');
+    span.textContent = authorDisplayName().slice(0, 14);
+  } else {
+    btn.classList.remove('signed-in');
+    span.textContent = cloudConfig.supabaseKey ? '登入 / 註冊' : '雲端設定';
+  }
+}
 
 const defaultAiConfig = () => ({
   provider: 'gemini',
@@ -239,8 +310,8 @@ function scrambleText(el, target) {
   scrambleMap.set(el, requestAnimationFrame(step));
 }
 
-/* Live 5-Axis Psyche Radar SVG */
-function psycheRadar(c) {
+/* Live 5-Axis Psyche Radar SVG (supports optional reference overlay) */
+function psycheRadar(c, compareWith = null) {
   const values = Array.isArray(c?.big) && c.big.length === 5 ? c.big : [50, 50, 50, 50, 50];
   const labels = ['OPEN', 'CONSC', 'EXTRA', 'AGREE', 'NEURO'];
   const cx = 110;
@@ -260,12 +331,19 @@ function psycheRadar(c) {
     return `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
       <text x="${lx.toFixed(1)}" y="${(ly + 3).toFixed(1)}" text-anchor="middle" fill="#8a909a" font-family="JetBrains Mono, Consolas, monospace" font-size="9" letter-spacing="1">${lbl}</text>`;
   }).join('');
-  const dataPts = values.map((v, i) => pt(i, Math.max(10, (v / 100) * maxR)));
+  const toPoly = (arr) => arr.map((v, i) => pt(i, Math.max(10, (v / 100) * maxR)));
+  const dataPts = toPoly(values);
   const poly = dataPts.map((p) => p.map((n) => n.toFixed(1)).join(',')).join(' ');
   const dots = dataPts.map(([x, y]) => `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.6" fill="#9ed8e6"/>`).join('');
 
+  let refLayer = '';
+  if (compareWith && Array.isArray(compareWith.big) && compareWith.big.length === 5) {
+    const refPts = toPoly(compareWith.big).map((p) => p.map((n) => n.toFixed(1)).join(',')).join(' ');
+    refLayer = `<polygon points="${refPts}" fill="rgba(217, 195, 158, 0.08)" stroke="#d9c39e" stroke-width="1.3" stroke-dasharray="4 3"/>`;
+  }
+
   return `<svg class="radar-svg" viewBox="0 0 220 208" aria-label="人格五維雷達圖">
-    ${rings}${axes}
+    ${rings}${axes}${refLayer}
     <polygon points="${poly}" fill="rgba(158, 216, 230, 0.16)" stroke="#9ed8e6" stroke-width="1.5"/>
     ${dots}
   </svg>`;
@@ -464,16 +542,234 @@ function refreshAiMounts() {
   updateNodeBadge();
 }
 
+/* ---------- Supabase Cloud Sync & Auth ---------- */
+async function syncDownCloudCards() {
+  const sb = getSupabase();
+  if (!sb || !currentUser) return;
+  cloudBusy = true;
+  try {
+    const { data, error } = await sb
+      .from('lorecards')
+      .select('*')
+      .eq('user_id', currentUser.id)
+      .order('updated_at', { ascending: false });
+    if (error) throw error;
+    const remote = (data || []).map((r) => Lore.fromRow(r));
+    const guestUnsynced = cards.filter((c) => !c.sample && !c.userId && !remote.some((r) => r.id === c.id));
+    const next = [...remote, ...guestUnsynced];
+    localStorage.setItem(key, JSON.stringify(next));
+    cards = next;
+    if (route === '#home') drawHome();
+    else if (route === '#explore') renderExploreGrid();
+  } catch (err) {
+    notify('雲端同步讀取失敗：' + (err.message || '請稍後再試'));
+  } finally {
+    cloudBusy = false;
+  }
+}
+
+async function upsertCloudCard(c) {
+  const sb = getSupabase();
+  if (!sb || !currentUser) return false;
+  const payload = Lore.toRow(c, currentUser.id, authorDisplayName());
+  const { error } = await sb.from('lorecards').upsert(payload, { onConflict: 'id' });
+  if (error) throw error;
+  return true;
+}
+
+async function deleteCloudCard(id) {
+  const sb = getSupabase();
+  if (!sb || !currentUser) return false;
+  const { error } = await sb.from('lorecards').delete().eq('id', id).eq('user_id', currentUser.id);
+  if (error) throw error;
+  return true;
+}
+
+async function syncLocalGuestCards() {
+  const sb = getSupabase();
+  if (!sb || !currentUser) return;
+  const guests = cards.filter((c) => !c.sample && !c.userId);
+  if (!guests.length) {
+    notify('目前沒有尚未同步的訪客角色卡');
+    return;
+  }
+  try {
+    const rows = guests.map((c) => Lore.toRow(c, currentUser.id, authorDisplayName()));
+    const { error } = await sb.from('lorecards').upsert(rows, { onConflict: 'id' });
+    if (error) throw error;
+    await syncDownCloudCards();
+    notify(`已將 ${guests.length} 張角色卡同步至雲端帳號`);
+    if (dialog.open) openAuthModal();
+  } catch (err) {
+    notify('同步失敗：' + (err.message || '請檢查資料庫權限'));
+  }
+}
+
+async function fetchPublicCards() {
+  const sb = getSupabase();
+  const samplePool = Lore.examples.map((c, i) => Lore.normalize({
+    ...c,
+    id: `sample-${c.alias || i}`,
+    sample: true,
+    isPublic: true,
+    authorName: 'LORECARD ARCHIVE',
+    updated: Date.now() - i * 86400000
+  }));
+
+  let remotePool = [];
+  if (sb) {
+    publicLoading = true;
+    try {
+      const { data, error } = await sb
+        .from('lorecards')
+        .select('*')
+        .eq('is_public', true)
+        .order('updated_at', { ascending: false })
+        .limit(60);
+      if (!error && Array.isArray(data)) {
+        remotePool = data.map((r) => Lore.fromRow(r));
+      }
+    } catch {
+      // Fallback gracefully to local/sample pool
+    } finally {
+      publicLoading = false;
+    }
+  }
+
+  const localPublic = cards.filter((c) => c.isPublic && !c.sample);
+  const byId = new Map();
+  [...remotePool, ...localPublic, ...samplePool].forEach((item) => {
+    if (!byId.has(item.id)) byId.set(item.id, item);
+  });
+  publicCards = [...byId.values()];
+}
+
+function renderCloudConfigSection(openByDefault = false) {
+  return `
+    <details class="ai-config" ${openByDefault ? 'open' : ''}>
+      <summary class="ai-config-head" style="cursor:pointer">
+        <span class="ai-config-label">SUPABASE CONNECTION // 雲端連線設定</span>
+        <span class="ai-badge ${cloudConfig.supabaseKey ? 'ok' : ''}">${cloudConfig.supabaseKey ? 'CONFIGURED' : 'KEY NEEDED'}</span>
+      </summary>
+      <div class="ai-config-body">
+        <label class="field">
+          <span>_SUPABASE_URL</span>
+          <input id="cfgSbUrl" type="url" value="${esc(cloudConfig.supabaseUrl)}" placeholder="https://xxxx.supabase.co">
+        </label>
+        <label class="field">
+          <span>_PUBLISHABLE_KEY // (anon / sb_publishable_...)</span>
+          <input id="cfgSbKey" type="password" autocomplete="off" spellcheck="false" value="${esc(cloudConfig.supabaseKey)}" placeholder="貼上 Supabase Project Settings → API 的 Publishable Key">
+        </label>
+        <p class="api-note">此設定只會儲存在您的瀏覽器；若要讓所有訪客直接登入使用，亦可將 Publishable Key 填入 <code>config.js</code>。</p>
+      </div>
+    </details>
+  `;
+}
+
+function openAuthModal() {
+  const sb = getSupabase();
+  const guestCount = cards.filter((c) => !c.sample && !c.userId).length;
+
+  if (currentUser) {
+    modal(
+      'ACCOUNT & CLOUD // 雲端帳號',
+      `<div class="auth-status-card">
+        <strong>${esc(authorDisplayName())}</strong>
+        <span>${esc(currentUser.email || '')} · CLOUD SYNC ACTIVE</span>
+      </div>
+      <label class="field">
+        <span>_DISPLAY_NAME // 公開探索頁顯示名稱</span>
+        <div class="api-key-row">
+          <input id="authDisplayName" type="text" maxlength="40" value="${esc(authorDisplayName())}" placeholder="輸入創作者代號">
+          <button type="button" class="api-mini-btn" data-act="saveProfile">更新名稱</button>
+        </div>
+      </label>
+      <p class="error" role="alert" id="authErr"></p>
+      <div class="modalactions">
+        ${guestCount ? `<button type="button" class="btn primary" data-act="syncGuests">上傳 ${guestCount} 張本機角色至雲端</button>` : `<button type="button" class="btn" data-act="refreshCloud">重新載入雲端角色</button>`}
+        <button type="button" class="btn destructive" data-act="signOut">登出帳號</button>
+      </div>
+      ${renderCloudConfigSection(false)}`
+    );
+    return;
+  }
+
+  modal(
+    'CLOUD ACCESS // 註冊與登入',
+    `${!sb ? `<p class="help">尚未填入 Supabase Publishable Key（可於下方展開填寫，或填入專案的 <code>config.js</code>）。</p>` : `<p class="help">登入後，您建立的角色卡將自動保存至 Supabase 雲端資料庫，並在「探索共振」分享公開角色。</p>`}
+    <div class="auth-tabs" role="group" aria-label="帳號動作">
+      <button type="button" data-auth-tab="signin" aria-pressed="${authTab === 'signin'}">登入 // SIGN IN</button>
+      <button type="button" data-auth-tab="register" aria-pressed="${authTab === 'register'}">註冊 // REGISTER</button>
+    </div>
+    <form id="authForm" class="auth-form">
+      ${authTab === 'register' ? `
+        <label class="field">
+          <span>_DISPLAY_NAME // 創作者代號</span>
+          <input id="authName" type="text" maxlength="40" placeholder="例如：MIST_ARCHITECT">
+        </label>
+      ` : ''}
+      <label class="field">
+        <span>_EMAIL // 電子信箱</span>
+        <input id="authEmail" type="email" required autocomplete="email" placeholder="name@example.com">
+      </label>
+      <label class="field">
+        <span>_PASSWORD // 密碼（至少 6 碼）</span>
+        <input id="authPass" type="password" required minlength="6" autocomplete="${authTab === 'signin' ? 'current-password' : 'new-password'}" placeholder="••••••••">
+      </label>
+      <p class="error" role="alert" id="authErr"></p>
+      <div class="modalactions">
+        <button type="submit" class="btn primary" ${!sb ? 'disabled' : ''}>${authTab === 'signin' ? '登入雲端檔案庫' : '註冊新帳號'}</button>
+      </div>
+    </form>
+    ${renderCloudConfigSection(!sb)}`
+  );
+}
+
+async function initCloud() {
+  updateAuthBadge();
+  const sb = getSupabase();
+  if (!sb) return;
+  try {
+    const { data: { session } } = await sb.auth.getSession();
+    currentUser = session?.user || null;
+    updateAuthBadge();
+    if (currentUser) await syncDownCloudCards();
+
+    sb.auth.onAuthStateChange(async (event, sessionState) => {
+      const prevId = currentUser?.id || '';
+      currentUser = sessionState?.user || null;
+      updateAuthBadge();
+      if (event === 'SIGNED_IN' && currentUser && currentUser.id !== prevId) {
+        await syncDownCloudCards();
+        if (dialog.open && $('#authForm')) dialog.close();
+        notify(`歡迎回來，${authorDisplayName()}`);
+      } else if (event === 'SIGNED_OUT') {
+        const fallback = Lore.examples.map((c, i) => Lore.normalize({ ...c, sample: true, updated: Date.now() - i }));
+        localStorage.setItem(key, JSON.stringify(fallback));
+        cards = fallback;
+        if (route === '#home') drawHome();
+        else if (route === '#explore') drawExplore();
+      }
+    });
+  } catch {
+    // Ignore init error when offline
+  }
+}
+
 function modal(title, body) {
   box.innerHTML = `<header class="modalhead"><h2 id="modalTitle">${esc(title)}</h2><button class="square" data-act="close" aria-label="關閉">${icon('close')}</button></header>${body}`;
   dialog.setAttribute('aria-labelledby', 'modalTitle');
   if (!dialog.open) dialog.showModal();
 }
 
-function openDossier(id) {
+function openDossier(id, opts = {}) {
   const idx = cards.findIndex((x) => x.id === id);
-  const c = cards[idx];
+  const c = opts.card || cards[idx];
   if (!c) return;
+  const compareWith = opts.compareWith || null;
+  const res = compareWith ? Lore.resonance(compareWith, c) : null;
+  const isExplore = Boolean(opts.card);
+
   homeAction = c.id;
   setBloom(c);
   setTelemetry(c);
@@ -492,7 +788,7 @@ function openDossier(id) {
     <span class="corner-anchor bl"></span><span class="corner-anchor br"></span>
     <div class="dossier-shell">
       <div class="dossier-topbar">
-        <span class="dossier-id">${esc(cardCode(c, idx))} // ARCHIVE DOSSIER</span>
+        <span class="dossier-id">${isExplore ? `RESONANCE ${res ? res.score + '%' : ''} // ${esc(c.authorName || 'COMMUNITY')}` : `${esc(cardCode(c, Math.max(0, idx)))} // ARCHIVE DOSSIER`}</span>
         <button class="square" data-act="closeDossier" aria-label="關閉檔案檢視">${icon('close')}</button>
       </div>
       <div class="dossier-layout">
@@ -500,11 +796,18 @@ function openDossier(id) {
           <div class="dossier-art">
             ${portrait(c)}
             <span class="type">${c.mode === 'mbti' ? esc(c.mbti) : 'BIG FIVE'}</span>
-            ${c.sample ? '<small class="sample">SAMPLE</small>' : ''}
+            ${c.isPublic ? '<small class="public-pill">PUBLIC</small>' : (c.sample ? '<small class="sample">SAMPLE</small>' : '')}
           </div>
           <div class="dossier-stats-box">
-            <div class="dossier-stats-head"><span>PSYCHE MATRIX</span><span>${c.mode === 'big' ? 'BIG FIVE' : esc(c.mbti)}</span></div>
-            ${psycheRadar(c)}
+            <div class="dossier-stats-head"><span>${compareWith ? 'DUAL PSYCHE OVERLAY' : 'PSYCHE MATRIX'}</span><span>${c.mode === 'big' ? 'BIG FIVE' : esc(c.mbti)}</span></div>
+            ${psycheRadar(c, compareWith)}
+            ${compareWith ? `
+              <div class="explore-legend" style="justify-content:center;margin-top:6px">
+                <span class="legend-dot"><i></i>${esc(c.name)}</span>
+                <span class="legend-dot ref"><i></i>${esc(compareWith.name)}</span>
+              </div>
+              <p class="resonance-sub" style="text-align:center;margin-top:8px">五維 ${res.bigScore}% · MBTI ${res.mbtiScore}% · 標籤 ${res.tagScore}%</p>
+            ` : ''}
           </div>
         </div>
         <div>
@@ -524,8 +827,12 @@ function openDossier(id) {
           ${c.voice ? `<div class="dossier-block"><h4>_VOICE // 說話方式</h4><p>${esc(c.voice)}</p></div>` : ''}
           ${tags(c).length ? `<div class="tags">${tags(c).map((t) => `<span>${esc(t)}</span>`).join('')}</div>` : ''}
           <div class="dossier-actions">
-            <a class="btn primary" href="#edit/${encodeURIComponent(c.id)}" data-act="closeDossier">${icon('edit')}編輯檔案</a>
-            <button class="btn" data-act="shareFromDossier" data-id="${esc(c.id)}">${icon('share')}分享與匯出</button>
+            ${isExplore
+              ? `<button type="button" class="btn primary" data-act="cloneExplore" data-id="${esc(c.id)}">${icon('copy')}複製為創作參考</button>
+                 <button type="button" class="btn" data-act="shareExplore" data-id="${esc(c.id)}">${icon('share')}查看提示詞 / 匯出</button>`
+              : `<a class="btn primary" href="#edit/${encodeURIComponent(c.id)}" data-act="closeDossier">${icon('edit')}編輯檔案</a>
+                 <button class="btn" data-act="shareFromDossier" data-id="${esc(c.id)}">${icon('share')}分享與匯出</button>`
+            }
             <button class="btn ghost" data-act="closeDossier">返回列表</button>
           </div>
         </div>
@@ -684,7 +991,7 @@ function renderGrid() {
         ${portrait(c)}
         <span class="visual-code">${esc(cardCode(c, idx))}</span>
         <span class="type">${c.mode === 'mbti' ? esc(c.mbti) : 'BIG FIVE'}</span>
-        ${c.sample ? '<small class="sample">SAMPLE</small>' : ''}
+        ${c.isPublic ? '<small class="public-pill">PUBLIC</small>' : (c.sample ? '<small class="sample">SAMPLE</small>' : '')}
       </button>
       <div class="cardbody">
         <span class="card-kicker">_WORLD : ${esc(c.world || 'UNSPECIFIED')}</span>
@@ -710,6 +1017,150 @@ function renderGrid() {
       ${!query && modeFilter === 'all' && !storageFault ? '<a href="#new" class="btn primary">建立第一份角色檔案</a>' : ''}
     </div>
   `;
+}
+
+function getExploreRefCard() {
+  if (!cards.length) return Lore.normalize({ ...Lore.examples[0], id: 'default-ref' });
+  const found = cards.find((c) => c.id === exploreRefId);
+  if (found) return found;
+  exploreRefId = cards[0].id;
+  return cards[0];
+}
+
+function renderExploreRefBar() {
+  const ref = getExploreRefCard();
+  const bar = $('#exploreRefBar');
+  if (!bar) return;
+  bar.innerHTML = `
+    <div class="explore-ref-thumb">${portrait(ref)}</div>
+    <div class="explore-ref-info">
+      <div class="explore-ref-label">REFERENCE PERSONA // 選擇用來比對的基準角色</div>
+      <div class="explore-ref-select-row">
+        <select id="exploreRef" class="explore-ref-select" aria-label="選擇比對基準角色">
+          ${cards.map((c) => `<option value="${esc(c.id)}" ${c.id === ref.id ? 'selected' : ''}>${esc(c.name)}（${c.mode === 'big' ? 'Big Five' : esc(c.mbti)}）</option>`).join('')}
+        </select>
+        <span class="alias">${esc(ref.role || 'UNSPECIFIED')}</span>
+      </div>
+    </div>
+    <div class="explore-legend">
+      <span class="legend-dot"><i></i>公開角色</span>
+      <span class="legend-dot ref"><i></i>基準角色（${esc(ref.name)}）</span>
+    </div>
+  `;
+}
+
+function renderExploreGrid() {
+  const grid = $('#exploreGrid');
+  if (!grid) return;
+  const ref = getExploreRefCard();
+  const q = exploreQuery.trim().toLowerCase();
+
+  const items = publicCards
+    .filter((c) => c.id !== ref.id && !(c.sample && ref.alias && c.alias === ref.alias && c.name === ref.name))
+    .filter((c) => exploreMode === 'all' || c.mode === exploreMode)
+    .filter((c) => !q || [c.name, c.role, c.alias, c.tags, c.world, c.authorName].join(' ').toLowerCase().includes(q))
+    .map((c) => ({ card: c, res: Lore.resonance(ref, c) }))
+    .sort((a, b) => (exploreSort === 'match' ? b.res.score - a.res.score : b.card.updated - a.card.updated));
+
+  const countEl = $('#exploreCount');
+  if (countEl) countEl.textContent = `${String(items.length).padStart(2, '0')} SIGNALS`;
+
+  if (publicLoading && !items.length) {
+    grid.innerHTML = `<div class="empty"><h3>正在掃描雲端公開檔案庫…</h3><p>請稍候，正在從 Supabase 讀取公開角色與計算共振矩陣。</p></div>`;
+    return;
+  }
+
+  grid.innerHTML = items.map(({ card: c, res }, idx) => `
+    <article class="card" data-id="${esc(c.id)}">
+      <button type="button" class="visual" data-act="inspectExplore" data-id="${esc(c.id)}" aria-label="檢視公開角色 ${esc(c.name)}">
+        ${portrait(c)}
+        <span class="visual-code">${esc(cardCode(c, idx))}</span>
+        <span class="resonance-badge">${res.score}% MATCH</span>
+        <span class="type">${c.mode === 'mbti' ? esc(c.mbti) : 'BIG FIVE'}</span>
+      </button>
+      <div class="cardbody">
+        <span class="card-kicker">_CREATOR : ${esc(c.authorName || 'ANONYMOUS')}</span>
+        <div class="namerow">
+          <button type="button" class="cardname" data-act="inspectExplore" data-id="${esc(c.id)}">${esc(c.name)}</button>
+          <span class="alias" lang="en">${esc(c.alias || 'PERSONA')}</span>
+        </div>
+        <p class="role">${esc(c.role || '未設定職業')}</p>
+        <div class="resonance-meter">
+          <div class="resonance-track"><div class="resonance-fill" style="width:${res.score}%"></div></div>
+          <div class="resonance-sub">五維 ${res.bigScore}% · MBTI ${res.mbtiScore}% · 標籤 ${res.tagScore}%</div>
+        </div>
+        <div class="tags">${tags(c).slice(0, 3).map((t) => `<span>${esc(t)}</span>`).join('')}</div>
+      </div>
+      <div class="cardfoot">
+        <div class="cardfoot-actions">
+          <button type="button" data-act="inspectExplore" data-id="${esc(c.id)}">${icon('eye')}對比分析</button>
+          <button type="button" data-act="cloneExplore" data-id="${esc(c.id)}">${icon('copy')}複製參考</button>
+        </div>
+      </div>
+    </article>
+  `).join('') || `
+    <div class="empty">
+      <h3>尚無符合條件的公開角色</h3>
+      <p>${cloudConfig.supabaseKey ? '試著清除搜尋關鍵字，或將你自己的角色設為「公開」分享到探索系統！' : '目前僅顯示內建範例角色；在右上角填入 Supabase 金鑰後即可同步全站公開角色庫。'}</p>
+      <a href="#new" class="btn primary">建立並公開角色</a>
+    </div>
+  `;
+}
+
+async function drawExplore() {
+  const ref = getExploreRefCard();
+  setBloom(ref);
+  setTelemetry(ref);
+
+  main.innerHTML = `
+    <section class="explore">
+      <div class="explore-head">
+        <div>
+          <p class="explore-kicker">RESONANCE EXPLORER // 相似角色探索系統</p>
+          <h1>人格共振探索</h1>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn ghost" data-act="refreshExplore">${icon('spark')}重新掃描公開庫</button>
+          ${!currentUser ? `<button type="button" class="btn primary" data-act="authModal">登入公開我的角色</button>` : `<a href="#new" class="btn primary">${icon('plus')}建立公開角色</a>`}
+        </div>
+      </div>
+
+      <div class="explore-ref-bar" id="exploreRefBar"></div>
+
+      <div class="librarybar">
+        <div class="titleline">
+          ${archiveIcon()}
+          <h2>公開檔案矩陣</h2>
+          <span class="count" id="exploreCount">00 SIGNALS</span>
+        </div>
+        <div class="controls">
+          <div class="mode-tabs" role="group" aria-label="探索模式篩選">
+            <button type="button" data-ex-filter="all" aria-pressed="${exploreMode === 'all'}">ALL</button>
+            <button type="button" data-ex-filter="mbti" aria-pressed="${exploreMode === 'mbti'}">MBTI</button>
+            <button type="button" data-ex-filter="big" aria-pressed="${exploreMode === 'big'}">BIG FIVE</button>
+          </div>
+          <label class="pill-search">
+            <input id="exploreSearch" type="search" value="${esc(exploreQuery)}" placeholder="搜尋公開角色、標籤或作者..." aria-label="搜尋公開角色">
+            ${icon('search')}
+          </label>
+          <label class="sort">
+            ${icon('sort')}
+            <select id="exploreSort" aria-label="探索排序">
+              <option value="match">相似度最高</option>
+              <option value="recent">最新公開</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="slash-rule collection-rule" aria-hidden="true"></div>
+      <div id="exploreGrid" class="grid"></div>
+    </section>
+  `;
+
+  $('#exploreSort').value = exploreSort;
+  renderExploreRefBar();
+  await fetchPublicCards();
+  if (route === '#explore') renderExploreGrid();
 }
 
 function field(k, wide = false, multiline = false) {
@@ -823,8 +1274,8 @@ function drawEditor() {
                 <button type="button" class="btn primary" data-act="generate">${icon('spark')}產生角色草稿</button>
                 <button type="button" class="linkbtn" data-act="import">${icon('upload')}匯入 JSON</button>
               </div>
-              <div id="aiConfigMount">${renderInlineAiConfig()}</div>
               <p id="aiStatus" role="status" class="hint">${aiConfig.provider === 'local' && location.protocol === 'file:' ? '若要使用本機 Ollama 模式，請透過「啟動 Lorecard.cmd」開啟；或切換為 Google Gemini API 即可線上使用。' : '輸入角色構想後即可透過上方設定的 AI API 生成草稿，也可直接手動填寫下方欄位。'}</p>
+              <div id="aiConfigMount">${renderInlineAiConfig()}</div>
             </section>
           ` : ''}
 
@@ -836,6 +1287,13 @@ function drawEditor() {
               <label class="field wide">
                 <span>_PORTRAIT // 上傳自訂頭像（JPG / PNG / WebP）</span>
                 <input type="file" id="avatar" accept="image/png,image/jpeg,image/webp">
+              </label>
+              <label class="public-toggle wide">
+                <input type="checkbox" id="isPublicToggle" ${draft.isPublic ? 'checked' : ''}>
+                <div>
+                  <strong>公開至「探索共振」社群檔案庫</strong>
+                  <small>${currentUser ? '開啟後其他使用者可在探索頁搜尋、比對相似度並作為參考（僅您本人可編輯或刪除）。' : '登入雲端帳號後儲存，即可同步公開至所有使用者的「探索共振」檔案庫。'}</small>
+                </div>
               </label>
             </div>
           </section>
@@ -897,6 +1355,8 @@ function navigate() {
   if (next === '#new') {
     draft = Lore.empty();
     drawEditor();
+  } else if (next === '#explore') {
+    drawExplore();
   } else if (next.startsWith('#edit/')) {
     const c = cards.find((item) => encodeURIComponent(item.id) === next.slice(6));
     if (c) {
@@ -912,8 +1372,9 @@ function navigate() {
   }
 
   $('#homeNav').classList.toggle('active', route === '#home');
-  $('#newNav').classList.toggle('active', route !== '#home');
-  document.title = (route === '#home' ? '檔案陳列' : route === '#new' ? '建立檔案' : '編輯檔案') + '｜LORECARD';
+  $('#exploreNav')?.classList.toggle('active', route === '#explore');
+  $('#newNav').classList.toggle('active', route === '#new' || route.startsWith('#edit/'));
+  document.title = (route === '#home' ? '檔案陳列' : route === '#explore' ? '探索共振' : route === '#new' ? '建立檔案' : '編輯檔案') + '｜LORECARD';
   scrollTo(0, 0);
   if (document.activeElement !== document.body) main.focus({ preventScroll: true });
 }
@@ -945,7 +1406,13 @@ function openImport() {
 function parseAiJson(rawText) {
   const cleaned = String(rawText || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   if (!cleaned) throw Error('AI 未回傳內容，請再試一次。');
-  return JSON.parse(cleaned);
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const objMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (objMatch) return JSON.parse(objMatch[0]);
+    throw Error('AI 回傳格式不是有效的 JSON，請再試一次。');
+  }
 }
 
 async function requestAiDraft(userIdea, signal) {
@@ -959,6 +1426,15 @@ async function requestAiDraft(userIdea, signal) {
       throw Error('請先在「API CONFIG」填入您的 Google Gemini API Key。');
     }
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const generationConfig = {
+      temperature: 0.75,
+      maxOutputTokens: 4096,
+      responseMimeType: 'application/json',
+      responseSchema: Lore.geminiSchema
+    };
+    if (/2\.5.*flash/i.test(model)) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
     const r = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -966,11 +1442,7 @@ async function requestAiDraft(userIdea, signal) {
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: Lore.aiSystemPrompt }] },
         contents: [{ role: 'user', parts: [{ text: userIdea }] }],
-        generationConfig: {
-          temperature: 0.75,
-          responseMimeType: 'application/json',
-          responseSchema: Lore.geminiSchema
-        }
+        generationConfig
       })
     });
     const data = await r.json().catch(() => ({}));
@@ -982,7 +1454,17 @@ async function requestAiDraft(userIdea, signal) {
       if (r.status === 429) throw Error('已達 Gemini API 速率或配額上限，請稍後再試。');
       throw Error(msg || `Gemini API 錯誤（HTTP ${r.status}）。`);
     }
-    const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    const candidate = data.candidates?.[0];
+    if (!candidate) {
+      const block = data.promptFeedback?.blockReason;
+      throw Error(block ? `內容遭安全過濾器阻擋（${block}），請換個描述重試。` : 'Gemini 未回傳候選結果，請再試一次。');
+    }
+    if (candidate.finishReason === 'MAX_TOKENS') {
+      throw Error('AI 生成內容過長遭截斷，請縮短構想後再試一次。');
+    }
+    const parts = candidate.content?.parts || [];
+    const answerParts = parts.filter((p) => !p.thought && typeof p.text === 'string');
+    const text = (answerParts.length ? answerParts : parts).map((p) => p.text || '').join('');
     return Lore.coerceDraft(parseAiJson(text));
   }
 
@@ -1035,22 +1517,36 @@ async function requestAiDraft(userIdea, signal) {
 
 async function generate() {
   if (busy) return;
-  if (!idea.trim()) {
-    $('#aiStatus').textContent = '請先輸入角色構想。';
-    $('#idea').focus();
+  const currentIdea = ($('#idea')?.value ?? idea).trim();
+  idea = currentIdea;
+  const statusEl = $('#aiStatus');
+  if (!currentIdea) {
+    if (statusEl) {
+      statusEl.className = 'hint error';
+      statusEl.textContent = '請先輸入角色構想。';
+    }
+    $('#idea')?.focus();
     return;
   }
   if (aiConfig.provider === 'gemini' && !aiConfig.geminiKey.trim()) {
     aiConfigOpen = true;
     refreshAiMounts();
-    $('#aiStatus').textContent = '請先在上方「API CONFIG」填入您的 Google Gemini API Key。';
+    if ($('#aiStatus')) {
+      $('#aiStatus').className = 'hint error';
+      $('#aiStatus').textContent = '請先在下方「API CONFIG」填入您的 Google Gemini API Key。';
+    }
+    notify('請先填入 Gemini API Key');
     $('#cfgGeminiKey')?.focus();
     return;
   }
   if (aiConfig.provider === 'openai' && (!aiConfig.openaiKey.trim() || !aiConfig.openaiUrl.trim())) {
     aiConfigOpen = true;
     refreshAiMounts();
-    $('#aiStatus').textContent = '請先在上方「API CONFIG」填入自訂端點網址與 API Key。';
+    if ($('#aiStatus')) {
+      $('#aiStatus').className = 'hint error';
+      $('#aiStatus').textContent = '請先在下方「API CONFIG」填入自訂端點網址與 API Key。';
+    }
+    notify('請先填入 API 端點與金鑰');
     $('#cfgOpenaiKey')?.focus();
     return;
   }
@@ -1061,7 +1557,10 @@ async function generate() {
   const area = $('.editgrid');
   area.inert = true;
   const label = aiConfig.provider === 'gemini' ? `Gemini (${aiConfig.geminiModel || 'gemini-2.5-flash'})` : aiConfig.provider === 'openai' ? (aiConfig.openaiModel || '自訂模型') : '本機模型';
-  $('#aiStatus').textContent = `正在透過 ${label} 編譯角色結構…`;
+  if ($('#aiStatus')) {
+    $('#aiStatus').className = 'hint';
+    $('#aiStatus').textContent = `正在透過 ${label} 編譯角色結構…`;
+  }
 
   const status = document.createElement('div');
   status.className = 'pending';
@@ -1070,24 +1569,34 @@ async function generate() {
   $('.edithead').after(status);
 
   try {
-    const coerced = await requestAiDraft(idea, ctrl.signal);
+    const coerced = await requestAiDraft(currentIdea, ctrl.signal);
     if (busy !== ctrl) return;
     const fresh = Lore.normalize({
       ...coerced,
       id: draft.id,
       mode: draft.mode,
       portrait: draft.portrait,
-      image: draft.image
+      image: draft.image,
+      isPublic: draft.isPublic
     });
     draft = fresh;
     dirty = true;
+    aiConfigOpen = false;
     drawEditor();
-    $('#aiStatus').textContent = '草稿已載入終端。確認內容與人格模式後，按「儲存檔案」。';
-    notify('AI 草稿已載入');
-  } catch (e) {
-    if (busy === ctrl && $('#aiStatus')) {
-      $('#aiStatus').textContent = e.name === 'AbortError' ? '已取消生成。' : (e.message || '生成未完成，請檢查 API 設定或網路連線。');
+    if ($('#aiStatus')) {
+      $('#aiStatus').className = 'hint ok';
+      $('#aiStatus').textContent = '草稿已成功填入下方所有欄位。確認內容與人格設定後，按「儲存檔案」。';
     }
+    notify('AI 草稿已載入並填入欄位');
+    document.querySelector('input[name="name"]')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  } catch (e) {
+    console.error('[Lorecard AI]', e);
+    const errMsg = e.name === 'AbortError' ? '已取消生成。' : (e.message || '生成未完成，請檢查 API 設定或網路連線。');
+    if (busy === ctrl && $('#aiStatus')) {
+      $('#aiStatus').className = e.name === 'AbortError' ? 'hint' : 'hint error';
+      $('#aiStatus').textContent = errMsg;
+    }
+    if (e.name !== 'AbortError') notify(errMsg);
   } finally {
     area.inert = false;
     status.remove();
@@ -1130,7 +1639,7 @@ async function copyPrompt() {
   }
 }
 
-function save() {
+async function save() {
   if (busy) return;
   const name = document.querySelector('input[name=name]');
   if (!draft.name.trim()) {
@@ -1142,7 +1651,14 @@ function save() {
   }
   let c;
   try {
-    c = Lore.normalize({ ...draft, name: draft.name.trim(), sample: false, updated: Date.now() });
+    c = Lore.normalize({
+      ...draft,
+      name: draft.name.trim(),
+      sample: false,
+      userId: currentUser ? currentUser.id : draft.userId,
+      authorName: currentUser ? authorDisplayName() : draft.authorName,
+      updated: Date.now()
+    });
   } catch (e) {
     notify(e.message);
     return;
@@ -1156,8 +1672,17 @@ function save() {
     modeFilter = 'all';
     order = 'recent';
     featuredIndex = 0;
+    if (currentUser) {
+      try {
+        await upsertCloudCard(c);
+        notify(c.isPublic ? '已儲存並同步至雲端（已公開至探索庫）' : '已儲存並同步至雲端');
+      } catch (err) {
+        notify('已本機儲存，但雲端同步失敗：' + (err.message || '請稍後再試'));
+      }
+    } else {
+      notify('角色檔案已儲存（本機瀏覽器）');
+    }
     location.hash = 'home';
-    notify('角色檔案已儲存');
   }
 }
 
@@ -1219,6 +1744,23 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
+  const exFilterBtn = e.target.closest('[data-ex-filter]');
+  if (exFilterBtn) {
+    exploreMode = exFilterBtn.dataset.exFilter;
+    document.querySelectorAll('[data-ex-filter]').forEach((el) => {
+      el.setAttribute('aria-pressed', String(el.dataset.exFilter === exploreMode));
+    });
+    renderExploreGrid();
+    return;
+  }
+
+  const authTabBtn = e.target.closest('[data-auth-tab]');
+  if (authTabBtn) {
+    authTab = authTabBtn.dataset.authTab;
+    openAuthModal();
+    return;
+  }
+
   const inspectTarget = e.target.closest('[data-act="inspect"]');
   if (inspectTarget) {
     openDossier(inspectTarget.dataset.id);
@@ -1274,6 +1816,79 @@ document.addEventListener('click', async (e) => {
 
   if (action === 'close') { dialog.close(); return; }
   if (action === 'apiSettings') { openApiModal(); return; }
+  if (action === 'authModal') { openAuthModal(); return; }
+  if (action === 'signOut') {
+    const sb = getSupabase();
+    if (sb) await sb.auth.signOut();
+    currentUser = null;
+    updateAuthBadge();
+    dialog.close();
+    notify('已登出雲端帳號');
+    return;
+  }
+  if (action === 'syncGuests') { await syncLocalGuestCards(); return; }
+  if (action === 'refreshCloud') {
+    await syncDownCloudCards();
+    notify('已重新載入雲端角色庫');
+    return;
+  }
+  if (action === 'saveProfile') {
+    const sb = getSupabase();
+    const displayName = $('#authDisplayName')?.value.trim() || '';
+    if (!sb || !currentUser) return;
+    try {
+      const { data, error } = await sb.auth.updateUser({ data: { display_name: displayName } });
+      if (error) throw error;
+      currentUser = data.user || currentUser;
+      await sb.from('profiles').upsert({ id: currentUser.id, display_name: displayName }, { onConflict: 'id' });
+      updateAuthBadge();
+      notify('已更新創作者代號');
+    } catch (err) {
+      if ($('#authErr')) $('#authErr').textContent = err.message || '更新失敗';
+    }
+    return;
+  }
+  if (action === 'refreshExplore') {
+    await fetchPublicCards();
+    renderExploreGrid();
+    notify('已更新探索共振檔案庫');
+    return;
+  }
+  if (action === 'inspectExplore') {
+    const target = publicCards.find((x) => x.id === id);
+    if (target) openDossier(id, { card: target, compareWith: getExploreRefCard() });
+    return;
+  }
+  if (action === 'shareExplore') {
+    const target = publicCards.find((x) => x.id === id);
+    if (target) { dossierDialog.close(); share(target); }
+    return;
+  }
+  if (action === 'cloneExplore') {
+    const target = publicCards.find((x) => x.id === id);
+    if (!target) return;
+    if (dirty && !confirm('以複製的公開角色取代目前未儲存的草稿？')) return;
+    dossierDialog.close();
+    stopAI();
+    dirty = false;
+    history.pushState(null, '', '#new');
+    route = '';
+    navigate();
+    draft = Lore.normalize({
+      ...structuredClone(target),
+      id: crypto.randomUUID(),
+      name: target.name.slice(0, 92) + '（參考）',
+      isPublic: false,
+      sample: false,
+      userId: currentUser ? currentUser.id : '',
+      authorName: currentUser ? authorDisplayName() : '',
+      updated: Date.now()
+    });
+    dirty = true;
+    drawEditor();
+    notify('已複製為新創作草稿，可自由調整後儲存');
+    return;
+  }
   if (action === 'toggleAiConfig') { aiConfigOpen = !aiConfigOpen; refreshAiMounts(); return; }
   if (action === 'toggleReveal') { revealKey = !revealKey; refreshAiMounts(); return; }
   if (action === 'clearKey') {
@@ -1284,7 +1899,7 @@ document.addEventListener('click', async (e) => {
     notify('已清除 API 金鑰');
     return;
   }
-  if (action === 'save') { save(); return; }
+  if (action === 'save') { await save(); return; }
   if (action === 'generate') { await generate(); return; }
   if (action === 'cancelAI') { busy?.abort(); return; }
   if (action === 'import') { openImport(); return; }
@@ -1310,7 +1925,7 @@ document.addEventListener('click', async (e) => {
   if (action === 'copy') { await copyPrompt(); return; }
   if (action === 'preview') { share(draft, true); return; }
   if (action === 'export') {
-    const source = draft || c;
+    const source = draft || c || publicCards.find((x) => x.id === id);
     if (!source) return;
     if (!source.name.trim()) { notify('請先填寫角色名稱。'); return; }
     const url = URL.createObjectURL(new Blob([JSON.stringify(Lore.record(source), null, 2)], { type: 'application/json' }));
@@ -1352,6 +1967,9 @@ document.addEventListener('click', async (e) => {
       id: crypto.randomUUID(),
       name: c.name.slice(0, 95) + '（副本）',
       sample: false,
+      isPublic: false,
+      userId: currentUser ? currentUser.id : '',
+      authorName: currentUser ? authorDisplayName() : '',
       updated: Date.now()
     };
     if (changeLibrary((all) => [d, ...all])) {
@@ -1361,6 +1979,9 @@ document.addEventListener('click', async (e) => {
       featuredIndex = 0;
       dialog.close();
       drawHome();
+      if (currentUser) {
+        try { await upsertCloudCard(d); } catch {}
+      }
       notify('已建立獨立副本');
     }
     return;
@@ -1368,7 +1989,7 @@ document.addEventListener('click', async (e) => {
   if (action === 'delete') {
     modal(
       `DELETE // 「${c.name}」`,
-      `<p class="help">這張角色卡會從此瀏覽器移除。建議先透過分享視窗匯出 JSON 備份。</p>
+      `<p class="help">這張角色卡會從${currentUser ? '您的雲端帳號與此瀏覽器' : '此瀏覽器'}移除。建議先透過分享視窗匯出 JSON 備份。</p>
       <div class="modalactions">
         <button type="button" class="btn ghost" data-act="close" autofocus>保留檔案</button>
         <button type="button" class="btn destructive" data-act="confirmdelete">確認刪除</button>
@@ -1380,17 +2001,77 @@ document.addEventListener('click', async (e) => {
     dialog.close();
     featuredIndex = 0;
     drawHome();
+    if (currentUser) {
+      try { await deleteCloudCard(id); } catch {}
+    }
     notify('角色檔案已刪除');
+  }
+});
+
+document.addEventListener('submit', async (e) => {
+  if (e.target.id !== 'authForm') return;
+  e.preventDefault();
+  const sb = getSupabase();
+  if (!sb) return;
+  const email = $('#authEmail')?.value.trim() || '';
+  const password = $('#authPass')?.value || '';
+  const displayName = $('#authName')?.value.trim() || email.split('@')[0];
+  const errEl = $('#authErr');
+  if (errEl) errEl.textContent = '';
+
+  const btn = e.target.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+
+  try {
+    if (authTab === 'signin') {
+      const { data, error } = await sb.auth.signInWithPassword({ email, password });
+      if (error) throw error;
+      currentUser = data.user;
+      updateAuthBadge();
+      await syncDownCloudCards();
+      dialog.close();
+      notify(`已登入：${authorDisplayName()}`);
+    } else {
+      const { data, error } = await sb.auth.signUp({
+        email,
+        password,
+        options: { data: { display_name: displayName } }
+      });
+      if (error) throw error;
+      if (data.session && data.user) {
+        currentUser = data.user;
+        await sb.from('profiles').upsert({ id: currentUser.id, display_name: displayName }, { onConflict: 'id' });
+        updateAuthBadge();
+        await syncDownCloudCards();
+        dialog.close();
+        notify(`註冊並登入成功：${displayName}`);
+      } else {
+        if (errEl) errEl.textContent = '註冊成功！請前往電子信箱點擊驗證信中的連結，再回來登入。';
+      }
+    }
+  } catch (err) {
+    if (errEl) errEl.textContent = err.message || '驗證失敗，請確認信箱與密碼。';
+  } finally {
+    if (btn) btn.disabled = false;
   }
 });
 
 document.addEventListener('input', (e) => {
   const el = e.target;
+  if (el.id === 'cfgSbUrl') { cloudConfig.supabaseUrl = el.value.trim(); persistCloudConfig(); return; }
+  if (el.id === 'cfgSbKey') {
+    cloudConfig.supabaseKey = el.value.trim();
+    persistCloudConfig();
+    const submitBtn = $('#authForm button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = !getSupabase();
+    return;
+  }
   if (el.id === 'cfgGeminiKey') { aiConfig.geminiKey = el.value; persistAiConfig(); return; }
   if (el.id === 'cfgGeminiModel') { aiConfig.geminiModel = el.value; persistAiConfig(); return; }
   if (el.id === 'cfgOpenaiUrl') { aiConfig.openaiUrl = el.value; persistAiConfig(); return; }
   if (el.id === 'cfgOpenaiKey') { aiConfig.openaiKey = el.value; persistAiConfig(); return; }
   if (el.id === 'cfgOpenaiModel') { aiConfig.openaiModel = el.value; persistAiConfig(); return; }
+  if (el.id === 'exploreSearch') { exploreQuery = el.value; renderExploreGrid(); return; }
   if (el.id === 'search' || el.id === 'heroSearch') {
     query = el.value;
     if (el.id === 'search' && $('#heroSearch')) $('#heroSearch').value = query;
@@ -1426,6 +2107,23 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', async (e) => {
   const el = e.target;
+  if (el.id === 'isPublicToggle' && draft) {
+    draft.isPublic = el.checked;
+    dirty = true;
+    preview();
+    return;
+  }
+  if (el.id === 'exploreRef') {
+    exploreRefId = el.value;
+    renderExploreRefBar();
+    renderExploreGrid();
+    return;
+  }
+  if (el.id === 'exploreSort') {
+    exploreSort = el.value;
+    renderExploreGrid();
+    return;
+  }
   if (el.id === 'cfgRememberKey') {
     aiConfig.rememberKey = el.checked;
     persistAiConfig();
@@ -1491,4 +2189,5 @@ window.addEventListener('hashchange', navigate);
 
 initHudEqualizer();
 checkNodeStatus();
+initCloud();
 navigate();
